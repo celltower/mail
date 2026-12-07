@@ -140,21 +140,30 @@ pub(crate) fn account_set_clause(
     format!("{column} IN ({placeholders})")
 }
 
+/// `%value%` for a `LIKE` comparison, with `\`, `%` and `_` taken literally.
+fn like_contains(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
 /// One operator's predicate over the `m` alias, binding its value. Placeholders
 /// are `?n` keyed off the running `bind` length, so this composes with any
 /// binds already pushed by the caller. `in:anywhere` keeps every message.
 fn filter_clause(filter: &Filter, bind: &mut Vec<Box<dyn rusqlite::types::ToSql>>) -> String {
     match filter {
         Filter::From(from) => {
-            bind.push(Box::new(format!("%{}%", from.to_lowercase())));
+            bind.push(Box::new(like_contains(&from.to_lowercase())));
             format!(
-                "(LOWER(COALESCE(m.from_addr,'')) LIKE ?{n} OR LOWER(COALESCE(m.from_name,'')) LIKE ?{n})",
+                "(LOWER(COALESCE(m.from_addr,'')) LIKE ?{n} ESCAPE '\\' OR LOWER(COALESCE(m.from_name,'')) LIKE ?{n} ESCAPE '\\')",
                 n = bind.len()
             )
         }
         Filter::To(to) => {
-            bind.push(Box::new(format!("%{}%", to.to_lowercase())));
-            format!("LOWER(m.to_json) LIKE ?{}", bind.len())
+            bind.push(Box::new(like_contains(&to.to_lowercase())));
+            format!("LOWER(m.to_json) LIKE ?{} ESCAPE '\\'", bind.len())
         }
         Filter::In(role) => {
             bind.push(Box::new(*role));
@@ -185,11 +194,7 @@ fn filter_clause(filter: &Filter, bind: &mut Vec<Box<dyn rusqlite::types::ToSql>
             format!("m.size < ?{}", bind.len())
         }
         Filter::Filename(name) => {
-            let escaped = name
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            bind.push(Box::new(format!("%{escaped}%")));
+            bind.push(Box::new(like_contains(name)));
             format!(
                 "EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id
                          AND LOWER(COALESCE(a.filename,'')) LIKE ?{} ESCAPE '\\')",
@@ -1143,6 +1148,9 @@ mod tests {
 
         // In the inbox, a from: search finds it.
         assert_eq!(ids("from:sender"), vec![thread_id]);
+        // `%` and `_` are letters in an address, not LIKE wildcards.
+        assert!(ids("from:sen_er").is_empty());
+        assert!(ids("from:%").is_empty());
 
         // Move it to Trash: the default search no longer returns it (so trashing
         // a result actually removes it from the list)...
