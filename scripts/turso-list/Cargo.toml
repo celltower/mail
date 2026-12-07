@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "turso-list"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+description = "Compares the mailbox list on SQLite and local Turso. Not part of the app."
+
+# Outside the workspace on purpose. Depending on Turso from flectar-mail-core
+# pulls it into Cargo.lock, bumps the shared `cc` crate, and makes Flatpak
+# download the engine even though the app does not link it.
+
+[dependencies]
+rusqlite = { version = "0.41", features = ["bundled"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+turso = { version = "0.8.4", default-features = false }
