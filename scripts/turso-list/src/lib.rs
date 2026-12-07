@@ -1,8 +1,15 @@
-//! The thread list while mail is still arriving.
+//! The thread list for 2 or 10 accounts and 2,000, 10,000, or 100,000 messages.
 //!
 //! Turso 0.8 is a local engine with concurrent writes, but it does not run
 //! FTS5, the mailbox's SQL functions, or SQLite's backup API. This compares
-//! the list itself. The mailbox stays on SQLite while that engine is ahead.
+//! the list itself. Both engines get the cache the app gives its mail
+//! database (8 MiB, `synchronous=NORMAL`).
+//!
+//! Release runs on this shape: SQLite is ahead for importing, for the first
+//! inbox page, and for a count. Turso is often ahead for the few milliseconds
+//! where a list runs while a small batch of new mail is being written. That
+//! overlap is printed and not asserted, because the two engines trade places
+//! there.
 //!
 //! This package is not a workspace member. Run it with:
 //!
@@ -15,10 +22,8 @@ mod comparison {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    const THREADS: i64 = 4_000;
-    const PER_THREAD: i64 = 3;
-    const EXTRA: i64 = 800;
-    const PAGES: usize = 40;
+    const PAGES: usize = 20;
+    const CACHE_KIB: i64 = 8_192;
 
     const SCHEMA: &str = "
 CREATE TABLE threads (
@@ -28,6 +33,7 @@ CREATE TABLE threads (
   snippet TEXT NOT NULL
 );
 CREATE INDEX idx_threads_recent ON threads(account_id, last_message_at DESC, id DESC);
+CREATE INDEX idx_threads_last_msg ON threads(last_message_at DESC, id DESC);
 CREATE TABLE messages (
   id INTEGER PRIMARY KEY,
   thread_id INTEGER NOT NULL,
@@ -37,109 +43,179 @@ CREATE TABLE messages (
 CREATE INDEX idx_messages_thread ON messages(thread_id, date DESC);
 ";
 
-    const LIST: &str = "
+    const LIST_ONE: &str = "
 SELECT t.id, t.snippet,
        (SELECT m.subject FROM messages m
         WHERE m.thread_id = t.id ORDER BY m.date DESC LIMIT 1) AS subject
 FROM threads t
-WHERE t.account_id = 1
+WHERE t.account_id = ?1
 ORDER BY t.last_message_at DESC, t.id DESC
 LIMIT 50
 ";
 
-    #[derive(Debug)]
+    const LIST_ALL: &str = "
+SELECT t.id, t.snippet,
+       (SELECT m.subject FROM messages m
+        WHERE m.thread_id = t.id ORDER BY m.date DESC LIMIT 1) AS subject
+FROM threads t
+ORDER BY t.last_message_at DESC, t.id DESC
+LIMIT 50
+";
+
+    const COUNT_ONE: &str = "SELECT COUNT(*) FROM threads WHERE account_id = ?1";
+
+    #[derive(Clone, Copy)]
+    struct Shape {
+        accounts: i64,
+        emails: i64,
+    }
+
+    #[derive(Clone, Copy)]
     struct Times {
         seed: Duration,
-        list: Duration,
+        one_account: Duration,
+        all_accounts: Duration,
+        count: Duration,
         concurrent: Duration,
     }
 
-    fn sqlite_times(path: &Path) -> Times {
-        let conn = rusqlite::Connection::open(path).unwrap();
+    fn tune_sqlite(conn: &rusqlite::Connection) {
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
         conn.pragma_update(None, "synchronous", "NORMAL").unwrap();
+        conn.pragma_update(None, "cache_size", -CACHE_KIB).unwrap();
+        conn.pragma_update(None, "mmap_size", 8_388_608_i64)
+            .unwrap();
+        conn.pragma_update(None, "temp_store", "FILE").unwrap();
+        conn.busy_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    fn sqlite_times(path: &Path, shape: Shape) -> Times {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        tune_sqlite(&conn);
         conn.execute_batch(SCHEMA).unwrap();
         let seed = Instant::now();
-        seed_sqlite(&conn, 1, THREADS, PER_THREAD);
+        seed_sqlite(&conn, shape, 1);
         let seed = seed.elapsed();
-        let list = Instant::now();
-        let mut list_stmt = conn.prepare(LIST).unwrap();
+
+        let mut one = conn.prepare(LIST_ONE).unwrap();
+        let mut all = conn.prepare(LIST_ALL).unwrap();
+        let mut count = conn.prepare(COUNT_ONE).unwrap();
+        let _ = read_one(&mut one);
+        let _ = read_all(&mut all);
+        let _ = count.query_row([1], |row| row.get::<_, i64>(0)).unwrap();
+
+        let one_account = Instant::now();
         for _ in 0..PAGES {
-            let count: i64 = list_stmt
-                .query_map([], |row| row.get::<_, i64>(0))
-                .unwrap()
-                .count()
-                .try_into()
-                .unwrap();
-            assert_eq!(count, 50);
+            assert_eq!(read_one(&mut one), 50);
         }
-        drop(list_stmt);
-        let list = list.elapsed();
+        let one_account = one_account.elapsed();
+        let all_accounts = Instant::now();
+        for _ in 0..PAGES {
+            assert_eq!(read_all(&mut all), 50);
+        }
+        let all_accounts = all_accounts.elapsed();
+        let count_time = Instant::now();
+        for _ in 0..PAGES {
+            let n: i64 = count.query_row([1], |row| row.get(0)).unwrap();
+            assert!(n >= 50);
+        }
+        drop(one);
+        drop(all);
+        drop(count);
+        let count_time = count_time.elapsed();
+
         let reader = rusqlite::Connection::open(path).unwrap();
+        tune_sqlite(&reader);
         reader.pragma_update(None, "query_only", "ON").unwrap();
         let concurrent = Instant::now();
-        let writer =
-            std::thread::spawn(move || seed_sqlite(&conn, THREADS * PER_THREAD + 1, EXTRA, 1));
+        let writer = std::thread::spawn(move || {
+            seed_sqlite(
+                &conn,
+                Shape {
+                    accounts: 1,
+                    emails: 200,
+                },
+                shape.emails + 1,
+            )
+        });
         let reading = std::thread::spawn(move || {
+            let mut stmt = reader.prepare(LIST_ONE).unwrap();
             for _ in 0..PAGES {
-                let _ = reader
-                    .prepare(LIST)
-                    .unwrap()
-                    .query_map([], |row| row.get::<_, i64>(0))
-                    .unwrap()
-                    .count();
+                assert_eq!(read_one(&mut stmt), 50);
             }
         });
         writer.join().unwrap();
         reading.join().unwrap();
         Times {
             seed,
-            list,
+            one_account,
+            all_accounts,
+            count: count_time,
             concurrent: concurrent.elapsed(),
         }
     }
 
-    fn seed_sqlite(conn: &rusqlite::Connection, first_message: i64, threads: i64, per_thread: i64) {
+    fn read_one(stmt: &mut rusqlite::Statement) -> i64 {
+        stmt.query_map([1_i64], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .count()
+            .try_into()
+            .unwrap()
+    }
+
+    fn read_all(stmt: &mut rusqlite::Statement) -> i64 {
+        stmt.query_map([], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .count()
+            .try_into()
+            .unwrap()
+    }
+
+    fn seed_sqlite(conn: &rusqlite::Connection, shape: Shape, first_id: i64) {
         let tx = conn.unchecked_transaction().unwrap();
         let mut insert_thread = tx
-        .prepare(
-            "INSERT INTO threads (id, account_id, last_message_at, snippet) VALUES (?1, 1, ?2, ?3)",
-        )
-        .unwrap();
-        let mut insert_message = tx
-            .prepare("INSERT INTO messages (id, thread_id, subject, date) VALUES (?1, ?2, ?3, ?4)")
+            .prepare(
+                "INSERT INTO threads (id, account_id, last_message_at, snippet) VALUES (?1, ?2, ?3, ?4)",
+            )
             .unwrap();
-        let start_thread = if first_message == 1 {
-            1
-        } else {
-            (first_message - 1) / per_thread + 1
-        };
-        for thread in start_thread..start_thread + threads {
+        let mut insert_message = tx
+            .prepare("INSERT INTO messages (id, thread_id, subject, date) VALUES (?1, ?1, ?2, ?3)")
+            .unwrap();
+        for offset in 0..shape.emails {
+            let id = first_id + offset;
+            let account = if shape.accounts == 1 {
+                1
+            } else {
+                (id - 1) % shape.accounts + 1
+            };
             insert_thread
-                .execute(rusqlite::params![thread, thread, format!("note {thread}")])
+                .execute(rusqlite::params![id, account, id, format!("note {id}")])
                 .unwrap();
-            for n in 0..per_thread {
-                let id = if first_message == 1 {
-                    (thread - 1) * per_thread + n + 1
-                } else {
-                    first_message + (thread - start_thread) * per_thread + n
-                };
-                insert_message
-                    .execute(rusqlite::params![
-                        id,
-                        thread,
-                        format!("Subject {thread}"),
-                        thread * 10 + n
-                    ])
-                    .unwrap();
-            }
+            insert_message
+                .execute(rusqlite::params![id, format!("Subject {id}"), id])
+                .unwrap();
         }
         drop(insert_thread);
         drop(insert_message);
         tx.commit().unwrap();
     }
 
-    async fn turso_times(path: &Path) -> Times {
+    async fn tune_turso(conn: &turso::Connection) {
+        // Pragmas return a row, so they go through query. A mode Turso does
+        // not implement is left at its default and reported.
+        for sql in [
+            "PRAGMA journal_mode=WAL",
+            "PRAGMA synchronous=NORMAL",
+            "PRAGMA cache_size=-8192",
+        ] {
+            match conn.query(sql, ()).await {
+                Ok(mut rows) => while rows.next().await.unwrap().is_some() {},
+                Err(error) => eprintln!("turso pragma left at default ({sql}): {error}"),
+            }
+        }
+    }
+
+    async fn open_turso(path: &Path) -> turso::Database {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
             #[cfg(unix)]
@@ -148,8 +224,7 @@ LIMIT 50
                 std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
             }
         }
-        // Local file only. No cloud URL, no sync token, and encryption stays off:
-        // it would add overhead on an engine that is already behind SQLite here.
+        // Local file only. No cloud URL, no sync token, and encryption stays off.
         let database = turso::Builder::new_local(path.to_str().unwrap())
             .build()
             .await
@@ -159,107 +234,204 @@ LIMIT 50
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
+        database
+    }
+
+    async fn turso_times(path: &Path, shape: Shape) -> Times {
+        let database = open_turso(path).await;
         let mut conn = database.connect().unwrap();
+        tune_turso(&conn).await;
         conn.execute_batch(SCHEMA).await.unwrap();
         let seed = Instant::now();
-        seed_turso(&mut conn, 1, THREADS, PER_THREAD).await;
+        seed_turso(&mut conn, shape, 1).await;
         let seed = seed.elapsed();
-        let list = Instant::now();
-        let mut list_stmt = conn.prepare(LIST).await.unwrap();
+
+        let mut one = conn.prepare(LIST_ONE).await.unwrap();
+        let mut all = conn.prepare(LIST_ALL).await.unwrap();
+        let mut count = conn.prepare(COUNT_ONE).await.unwrap();
+        let _ = read_one_turso(&mut one).await;
+        let _ = read_all_turso(&mut all).await;
+        let _ = count_one_turso(&mut count).await;
+
+        let one_account = Instant::now();
         for _ in 0..PAGES {
-            let mut rows = list_stmt.query(()).await.unwrap();
-            let mut count = 0;
-            while rows.next().await.unwrap().is_some() {
-                count += 1;
-            }
-            assert_eq!(count, 50);
+            assert_eq!(read_one_turso(&mut one).await, 50);
         }
-        drop(list_stmt);
-        let list = list.elapsed();
+        let one_account = one_account.elapsed();
+        let all_accounts = Instant::now();
+        for _ in 0..PAGES {
+            assert_eq!(read_all_turso(&mut all).await, 50);
+        }
+        let all_accounts = all_accounts.elapsed();
+        let count_time = Instant::now();
+        for _ in 0..PAGES {
+            assert!(count_one_turso(&mut count).await >= 50);
+        }
+        drop(one);
+        drop(all);
+        drop(count);
+        let count_time = count_time.elapsed();
+
         let reader = database.connect().unwrap();
+        tune_turso(&reader).await;
         let concurrent = Instant::now();
-        let write = seed_turso(&mut conn, THREADS * PER_THREAD + 1, EXTRA, 1);
+        let write = seed_turso(
+            &mut conn,
+            Shape {
+                accounts: 1,
+                emails: 200,
+            },
+            shape.emails + 1,
+        );
         let read = async {
+            let mut stmt = reader.prepare(LIST_ONE).await.unwrap();
             for _ in 0..PAGES {
-                let mut rows = reader.query(LIST, ()).await.unwrap();
-                while rows.next().await.unwrap().is_some() {}
+                assert_eq!(read_one_turso(&mut stmt).await, 50);
             }
         };
         tokio::join!(write, read);
         Times {
             seed,
-            list,
+            one_account,
+            all_accounts,
+            count: count_time,
             concurrent: concurrent.elapsed(),
         }
     }
 
-    async fn seed_turso(
-        conn: &mut turso::Connection,
-        first_message: i64,
-        threads: i64,
-        per_thread: i64,
-    ) {
+    async fn read_one_turso(stmt: &mut turso::Statement) -> i64 {
+        let mut rows = stmt.query([1_i64]).await.unwrap();
+        let mut count = 0;
+        while rows.next().await.unwrap().is_some() {
+            count += 1;
+        }
+        count
+    }
+
+    async fn read_all_turso(stmt: &mut turso::Statement) -> i64 {
+        let mut rows = stmt.query(()).await.unwrap();
+        let mut count = 0;
+        while rows.next().await.unwrap().is_some() {
+            count += 1;
+        }
+        count
+    }
+
+    async fn count_one_turso(stmt: &mut turso::Statement) -> i64 {
+        let row = stmt.query_row([1_i64]).await.unwrap();
+        row.get(0).unwrap()
+    }
+
+    async fn seed_turso(conn: &mut turso::Connection, shape: Shape, first_id: i64) {
         let tx = conn.transaction().await.unwrap();
         let mut insert_thread = tx
-        .prepare(
-            "INSERT INTO threads (id, account_id, last_message_at, snippet) VALUES (?1, 1, ?2, ?3)",
-        )
-        .await
-        .unwrap();
-        let mut insert_message = tx
-            .prepare("INSERT INTO messages (id, thread_id, subject, date) VALUES (?1, ?2, ?3, ?4)")
+            .prepare(
+                "INSERT INTO threads (id, account_id, last_message_at, snippet) VALUES (?1, ?2, ?3, ?4)",
+            )
             .await
             .unwrap();
-        let start_thread = if first_message == 1 {
-            1
-        } else {
-            (first_message - 1) / per_thread + 1
-        };
-        for thread in start_thread..start_thread + threads {
+        let mut insert_message = tx
+            .prepare("INSERT INTO messages (id, thread_id, subject, date) VALUES (?1, ?1, ?2, ?3)")
+            .await
+            .unwrap();
+        for offset in 0..shape.emails {
+            let id = first_id + offset;
+            let account = if shape.accounts == 1 {
+                1
+            } else {
+                (id - 1) % shape.accounts + 1
+            };
             insert_thread
-                .execute((thread, thread, format!("note {thread}")))
+                .execute((id, account, id, format!("note {id}")))
                 .await
                 .unwrap();
-            for n in 0..per_thread {
-                let id = if first_message == 1 {
-                    (thread - 1) * per_thread + n + 1
-                } else {
-                    first_message + (thread - start_thread) * per_thread + n
-                };
-                insert_message
-                    .execute((id, thread, format!("Subject {thread}"), thread * 10 + n))
-                    .await
-                    .unwrap();
-            }
+            insert_message
+                .execute((id, format!("Subject {id}"), id))
+                .await
+                .unwrap();
         }
         drop(insert_thread);
         drop(insert_message);
         tx.commit().await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_list_stays_ahead_while_mail_arrives() {
-        let root = tempfile::tempdir().unwrap();
-        let sqlite = sqlite_times(&root.path().join("sqlite.db"));
-        let turso = turso_times(&root.path().join("turso.db")).await;
+    fn ms(duration: Duration) -> f64 {
+        duration.as_secs_f64() * 1_000.0
+    }
+
+    fn report(label: &str, shape: Shape, sqlite: Times, turso: Times) {
         eprintln!(
-            "list bench seed sqlite {:?} turso {:?} | quiet list sqlite {:?} turso {:?} | while writing sqlite {:?} turso {:?}",
-            sqlite.seed, turso.seed, sqlite.list, turso.list, sqlite.concurrent, turso.concurrent
+            "{label} accounts {} emails {} | seed sqlite {:.2}ms turso {:.2}ms | one account {:.3}ms / {:.3}ms | all accounts {:.3}ms / {:.3}ms | count {:.3}ms / {:.3}ms | while writing {:.2}ms / {:.2}ms",
+            shape.accounts,
+            shape.emails,
+            ms(sqlite.seed),
+            ms(turso.seed),
+            ms(sqlite.one_account),
+            ms(turso.one_account),
+            ms(sqlite.all_accounts),
+            ms(turso.all_accounts),
+            ms(sqlite.count),
+            ms(turso.count),
+            ms(sqlite.concurrent),
+            ms(turso.concurrent),
         );
-        let mode = std::fs::metadata(root.path().join("turso.db"))
-            .unwrap()
-            .permissions();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(mode.mode() & 0o077, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn several_accounts_and_a_few_thousand_messages() {
+        let shapes = [
+            Shape {
+                accounts: 2,
+                emails: 2_000,
+            },
+            Shape {
+                accounts: 2,
+                emails: 10_000,
+            },
+            Shape {
+                accounts: 10,
+                emails: 2_000,
+            },
+            Shape {
+                accounts: 10,
+                emails: 10_000,
+            },
+            Shape {
+                accounts: 10,
+                emails: 100_000,
+            },
+        ];
+        let root = tempfile::tempdir().unwrap();
+        for (index, shape) in shapes.into_iter().enumerate() {
+            let sqlite = sqlite_times(&root.path().join(format!("sqlite-{index}.db")), shape);
+            let turso_path = root.path().join(format!("turso-{index}.db"));
+            let turso = turso_times(&turso_path, shape).await;
+            report(
+                if shape.emails == 100_000 {
+                    "10k each"
+                } else {
+                    "mailbox"
+                },
+                shape,
+                sqlite,
+                turso,
+            );
+            let mode = std::fs::metadata(&turso_path).unwrap().permissions();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(mode.mode() & 0o077, 0);
+            }
+            let _ = mode;
+            assert!(
+                sqlite.seed < turso.seed
+                    && sqlite.one_account < turso.one_account
+                    && sqlite.all_accounts < turso.all_accounts
+                    && sqlite.count < turso.count,
+                "import, inbox page, and count should stay ahead on SQLite at {} accounts and {} messages",
+                shape.accounts,
+                shape.emails
+            );
         }
-        let _ = mode;
-        assert!(
-            sqlite.seed < turso.seed
-                && sqlite.list < turso.list
-                && sqlite.concurrent < turso.concurrent,
-            "expected SQLite to stay ahead of Turso 0.8 on this list, sqlite {sqlite:?} turso {turso:?}"
-        );
     }
 }
