@@ -310,9 +310,9 @@ pub fn apply_invitation(
 pub struct Originator<'a> {
     /// The mail's From address.
     pub email: &'a str,
-    /// The receiving server confirmed that From, or the user acted on the
-    /// message themselves (RFC 6047 section 3). A From alone is easy to
-    /// forge.
+    /// The receiving server confirmed that From. A From alone is easy to
+    /// forge, and the user opening or answering the message does not
+    /// confirm who sent it.
     pub trusted: bool,
 }
 
