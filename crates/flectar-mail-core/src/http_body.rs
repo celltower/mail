@@ -108,6 +108,31 @@ pub(crate) fn single_line_excerpt(value: &str, max_chars: usize) -> String {
     output
 }
 
+/// An error excerpt that does not repeat OAuth token material. Token
+/// endpoints sometimes return a body that fails to parse and still contains
+/// `access_token`, `refresh_token`, `id_token` or `client_secret`.
+pub(crate) fn sensitive_excerpt(value: &str, max_chars: usize) -> String {
+    let end = value.floor_char_boundary((8 * 1024).min(value.len()));
+    single_line_excerpt(&redact_secret_fields(&value[..end]), max_chars)
+}
+
+fn redact_secret_fields(value: &str) -> String {
+    static JSON_FIELD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static FORM_FIELD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let json = JSON_FIELD.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)("(?:access_token|refresh_token|id_token|client_secret)"\s*:\s*")[^"]*""#,
+        )
+        .expect("oauth json redaction pattern")
+    });
+    let form = FORM_FIELD.get_or_init(|| {
+        regex::Regex::new(r"(?i)((?:access_token|refresh_token|id_token|client_secret)=)[^&\s]*")
+            .expect("oauth form redaction pattern")
+    });
+    let redacted = json.replace_all(value, "$1[redacted]\"");
+    form.replace_all(&redacted, "$1[redacted]").into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +153,16 @@ mod tests {
         assert_eq!(single_line_excerpt("  one\n two  ", 20), "one two");
         assert_eq!(single_line_excerpt("one two three", 7), "one two…");
         assert_eq!(single_line_excerpt("abcdefgh", 4), "abcd…");
+    }
+
+    #[test]
+    fn oauth_excerpts_drop_token_material() {
+        let body = r#"{"access_token":"ATOKEN-secret","refresh_token":"RTOKEN","typo":true} access_token=FORMTOKEN&ok=1"#;
+        let excerpt = super::sensitive_excerpt(body, 512);
+        assert!(!excerpt.contains("ATOKEN"));
+        assert!(!excerpt.contains("RTOKEN"));
+        assert!(!excerpt.contains("FORMTOKEN"));
+        assert!(excerpt.contains("[redacted]"));
+        assert!(excerpt.contains("typo"));
     }
 }

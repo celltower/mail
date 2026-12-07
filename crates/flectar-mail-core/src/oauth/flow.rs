@@ -210,7 +210,7 @@ pub async fn authorize_with_broker(
             |e| tracing::warn!(?provider, error = %e, "oauth: token endpoint unreachable"),
         )?;
     let tok: ExchangeResponse = serde_json::from_str(&body).map_err(|_| {
-        let detail = crate::http_body::single_line_excerpt(&body, 512);
+        let detail = crate::http_body::sensitive_excerpt(&body, 512);
         tracing::warn!(?provider, response = %detail, "oauth: token exchange rejected");
         CoreError::Auth(format!("token exchange failed: {detail}"))
     })?;

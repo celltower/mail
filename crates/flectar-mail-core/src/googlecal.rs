@@ -531,7 +531,7 @@ fn calendar_api_error(status: u16, body: &str) -> CoreError {
 }
 
 fn response_excerpt(body: &str) -> String {
-    let excerpt = http_body::single_line_excerpt(body, 240);
+    let excerpt = http_body::sensitive_excerpt(body, 240);
     if excerpt.is_empty() {
         return String::new();
     }
