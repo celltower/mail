@@ -538,26 +538,40 @@ async fn write_warm_start_snapshot(
     tokio::fs::create_dir_all(parent)
         .await
         .map_err(|error| error.to_string())?;
-    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    tokio::fs::write(&temporary, bytes)
-        .await
+    // A name built from the process id can be planted as a symlink before the
+    // write. A private temporary file is created exclusively, then renamed.
+    let written = tokio::task::spawn_blocking({
+        let parent = parent.to_path_buf();
+        let path = path.to_path_buf();
+        move || write_warm_start_file(&parent, &path, &bytes)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    written
+}
+
+fn write_warm_start_file(parent: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".warm-start-")
+        .suffix(".partial")
+        .tempfile_in(parent)
+        .map_err(|error| error.to_string())?;
+    temporary
+        .write_all(bytes)
+        .and_then(|()| temporary.flush())
+        .and_then(|()| temporary.as_file().sync_all())
         .map_err(|error| error.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
-            .await
+        temporary
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
             .map_err(|error| error.to_string())?;
     }
-    #[cfg(windows)]
-    if tokio::fs::try_exists(path).await.unwrap_or(false) {
-        tokio::fs::remove_file(path)
-            .await
-            .map_err(|error| error.to_string())?;
-    }
-    tokio::fs::rename(&temporary, path)
-        .await
-        .map_err(|error| error.to_string())
+    temporary.persist(path).map_err(|error| error.error.to_string())?;
+    Ok(())
 }
 
 async fn clear_warm_start_snapshot(path: &Path) -> Result<(), String> {
