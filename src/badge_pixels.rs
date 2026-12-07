@@ -10,6 +10,16 @@ pub(crate) mod linux;
 #[cfg(target_os = "windows")]
 pub(crate) mod windows;
 
+/// Whether `units` begins with the UTF-16 text `expected` and a following
+/// NUL. Only `units` is read, so a short or non-terminated buffer is a
+/// mismatch rather than a read past it.
+pub(crate) fn utf16_c_string_eq(units: &[u16], expected: &str) -> bool {
+    let expected: Vec<u16> = expected.encode_utf16().collect();
+    units.len() > expected.len()
+        && units[..expected.len()] == expected[..]
+        && units[expected.len()] == 0
+}
+
 /// The badge's colours, as red, green, blue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Palette {
@@ -269,13 +279,25 @@ pub(crate) fn scale_down(pixels: &[u8], from: usize, to: usize) -> Vec<u8> {
 mod tests {
     use super::{
         Badge, Palette, badge_width, centre, draw, fits, fits_narrowed, font_height, label,
-        on_accent, scale_down, tray_badge_height, tray_label,
+        on_accent, scale_down, tray_badge_height, tray_label, utf16_c_string_eq,
     };
 
     const DARK_TASKBAR: Palette = Palette {
         disc: [0x4c, 0xc2, 0xff],
         text: [0, 0, 0],
     };
+
+    #[test]
+    fn a_colour_change_name_must_be_terminated_inside_the_buffer() {
+        let mut units: Vec<u16> = "ImmersiveColorSet".encode_utf16().collect();
+        assert!(!utf16_c_string_eq(&units, "ImmersiveColorSet"));
+        units.push(0);
+        assert!(utf16_c_string_eq(&units, "ImmersiveColorSet"));
+        units.pop();
+        units.pop();
+        units.push(0);
+        assert!(!utf16_c_string_eq(&units, "ImmersiveColorSet"));
+    }
 
     #[test]
     fn counts_beyond_two_digits_read_99_plus() {
