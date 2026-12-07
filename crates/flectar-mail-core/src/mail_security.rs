@@ -525,6 +525,34 @@ impl Core {
     }
 }
 
+/// Drop `Sender` and `Resent-*` before a message built on another device is
+/// handed to SMTP. The envelope still comes from the parsed From and
+/// recipients; these headers would let that copy name a different sender.
+pub(crate) fn without_relayed_sender_headers(raw: &[u8]) -> Result<Vec<u8>> {
+    let at = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| error("Malformed message"))?;
+    let mut result = Vec::new();
+    let mut skip = false;
+    for line in raw[..at].split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if !line.starts_with(b" ") && !line.starts_with(b"\t") {
+            let name = line.split(|byte| *byte == b':').next().unwrap_or(line);
+            skip = name.eq_ignore_ascii_case(b"sender")
+                || (name.len() >= b"resent-".len()
+                    && name[..b"resent-".len()].eq_ignore_ascii_case(b"resent-"));
+        }
+        if !skip {
+            result.extend(line);
+            result.extend(b"\r\n");
+        }
+    }
+    result.extend(b"\r\n");
+    result.extend(&raw[at + 4..]);
+    Ok(result)
+}
+
 pub fn without_bcc(raw: &[u8]) -> Result<Vec<u8>> {
     let at = raw
         .windows(4)
@@ -880,6 +908,17 @@ mod tests {
         assert!(!partial_recipient_decryption(&format!(
             "[GNUPG:] FAILURE gpg-exit 33554433\n{ANONYMOUS_DECRYPTION}"
         )));
+    }
+
+    #[test]
+    fn a_relayed_message_loses_sender_and_resent_headers() {
+        let raw = b"From: me@example.com\r\nSender: ceo@attacker.example\r\nResent-From: ceo@attacker.example\r\n Subject: folded stays\r\nTo: you@example.com\r\n\r\nHello\r\n";
+        let stripped = String::from_utf8(without_relayed_sender_headers(raw).unwrap()).unwrap();
+        assert!(stripped.contains("From: me@example.com"));
+        assert!(stripped.contains("To: you@example.com"));
+        assert!(stripped.contains("Hello"));
+        assert!(!stripped.to_ascii_lowercase().contains("sender:"));
+        assert!(!stripped.to_ascii_lowercase().contains("resent-"));
     }
 
     #[test]
