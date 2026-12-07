@@ -91,7 +91,10 @@ pub(super) fn attach(reader: &ReaderRef) {
                 .await
                 .map_err(|error| error.to_string())?;
             let path = file.into_temp_path();
-            let name = format!("{}.eml", documents::safe_name(file_stem(&subject)));
+            let name = documents::saved_attachment_name(&format!(
+                "{}.eml",
+                documents::safe_name(file_stem(&subject))
+            ));
             // Where downloads go, as attachments save.
             let dialog = documents::download_dialog_for(&core).await;
             let saved = documents

@@ -219,6 +219,7 @@ const ACTIVE_DOWNLOAD_EXTENSIONS: &[&str] = &[
     "desktop",
     "dll",
     "dmg",
+    "eml",
     "dylib",
     "exe",
     "htm",
@@ -405,17 +406,21 @@ impl DocumentProvider for DesktopDocuments {
             flectar_mail_core::files::save_cached_file(&path, file.path())
                 .await
                 .map_err(|e| e.to_string())?;
-            // A saved attachment is a document, not a program. macOS also
-            // gets the quarantine flag Gatekeeper reads.
-            #[cfg(unix)]
-            clear_execute_permission(file.path());
-            #[cfg(windows)]
-            mark_of_the_web(file.path());
-            #[cfg(target_os = "macos")]
-            quarantine_download(file.path());
+            harden_saved_download(file.path());
             Ok(true)
         })
     }
+}
+
+/// A file the user saved from mail is a document. Clear execute permission,
+/// and on Windows and macOS mark it as a download.
+pub(crate) fn harden_saved_download(path: &Path) {
+    #[cfg(unix)]
+    clear_execute_permission(path);
+    #[cfg(windows)]
+    mark_of_the_web(path);
+    #[cfg(target_os = "macos")]
+    quarantine_download(path);
 }
 
 /// Drop the execute bits. The file can still be read and, if the user
@@ -518,6 +523,10 @@ mod tests {
         assert_eq!(
             saved_attachment_name("update.dmg"),
             "update.dmg.download"
+        );
+        assert_eq!(
+            saved_attachment_name("original.eml"),
+            "original.eml.download"
         );
         assert_eq!(
             saved_attachment_name("page.HTML"),

@@ -994,6 +994,9 @@ fn open_temporary_html(prefix: &str, html: &str) -> Result<(), String> {
         .and_then(|_| file.flush())
         .map_err(|error| error.to_string())?;
     let (_file, path) = file.keep().map_err(|error| error.error.to_string())?;
+    // The page is only what the reader already showed, with scripts refused.
+    // Mark the temporary file as a download before the browser opens it.
+    crate::documents::harden_saved_download(&path);
     let url = reqwest::Url::from_file_path(&path)
         .map_err(|()| "could not convert the temporary HTML path to a URL".to_owned())?;
     if let Err(error) = webbrowser::open(url.as_str()) {
