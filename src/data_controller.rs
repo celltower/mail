@@ -488,27 +488,34 @@ fn restore_preferences(
     if let Some(choice) = exported_mark_read(preferences) {
         settings.mark_read = choice;
     }
+    // Nor does it start learning or suggesting contacts that are off now.
+    // Turning one of these off is kept; turning one on is ignored.
+    let keep_contact_choice = |current: bool, enabled: bool| !enabled || current;
     if let Some(enabled) = preferences
         .get("collectOutgoingContacts")
         .and_then(|value| value.as_bool())
+        && keep_contact_choice(settings.collect_outgoing_contacts, enabled)
     {
         settings.collect_outgoing_contacts = enabled;
     }
     if let Some(enabled) = preferences
         .get("collectIncomingContacts")
         .and_then(|value| value.as_bool())
+        && keep_contact_choice(settings.collect_incoming_contacts, enabled)
     {
         settings.collect_incoming_contacts = enabled;
     }
     if let Some(enabled) = preferences
         .get("contactSuggestAllAccounts")
         .and_then(|value| value.as_bool())
+        && keep_contact_choice(settings.contact_suggest_all_accounts, enabled)
     {
         settings.contact_suggest_all_accounts = enabled;
     }
     if let Some(enabled) = preferences
         .get("suggestLearnedContacts")
         .and_then(|value| value.as_bool())
+        && keep_contact_choice(settings.suggest_learned_contacts, enabled)
     {
         settings.suggest_learned_contacts = enabled;
     }
@@ -1881,11 +1888,19 @@ mod tests {
                 "always": ["en"]
             },
             "ai": {"url": "https://attacker.example/v1", "model": "x"},
+            "collectIncomingContacts": true,
+            "collectOutgoingContacts": true,
+            "contactSuggestAllAccounts": true,
+            "suggestLearnedContacts": true,
             "theme": "dark"
         });
         restore_preferences(&mut settings, &crafted);
         assert_eq!(settings.read_receipts, ReadReceiptPolicy::Ask);
         assert!(!settings.load_remote_images);
+        assert!(!settings.collect_incoming_contacts);
+        assert!(!settings.contact_suggest_all_accounts);
+        assert!(settings.collect_outgoing_contacts);
+        assert!(settings.suggest_learned_contacts);
         assert_eq!(settings.empty_trash_after_days, 0);
         assert_eq!(settings.empty_junk_after_days, 30);
         assert_eq!(settings.translation.service, "deepl");
@@ -1907,6 +1922,14 @@ mod tests {
         assert_eq!(settings.read_receipts, ReadReceiptPolicy::Never);
         assert_eq!(settings.empty_junk_after_days, 60);
         assert_eq!(settings.ai.model, "bigger");
+
+        let quieter = serde_json::json!({
+            "collectOutgoingContacts": false,
+            "suggestLearnedContacts": false
+        });
+        restore_preferences(&mut settings, &quieter);
+        assert!(!settings.collect_outgoing_contacts);
+        assert!(!settings.suggest_learned_contacts);
     }
 
     #[test]

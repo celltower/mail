@@ -52,7 +52,17 @@ pub(crate) async fn preview(data: Vec<u8>, media: &str, name: &str) -> Result<Pr
             .await
             .map(|page| Preview::Pdf(data, page));
     }
-    if media.starts_with("image/") && media != "image/svg+xml" {
+    // SVG and HTML are pages. The preview shows their text, or a note,
+    // and never paints them: a renderer would run scripts and links.
+    if matches!(
+        media,
+        "image/svg+xml" | "text/html" | "application/xhtml+xml"
+    ) {
+        return Ok(Preview::Text(
+            "This file can run as a page, so Flectar Mail does not open it. Its saved copy does not start on its own.".into(),
+        ));
+    }
+    if media.starts_with("image/") {
         if data.len() > 16 * 1024 * 1024 {
             return Ok(Preview::Text(
                 "This image is too large to preview. Download it to view locally.".into(),
@@ -182,6 +192,10 @@ mod tests {
                 image.err().as_deref(),
                 Some("Could not decode this image safely. Download it to view locally.")
             );
+            let page = text(preview(b"<script>bad()</script>".to_vec(), "text/html", "note.html").await);
+            assert!(page.contains("does not open it"), "{page}");
+            let drawing = text(preview(b"<svg></svg>".to_vec(), "image/svg+xml", "logo.svg").await);
+            assert!(drawing.contains("does not open it"), "{drawing}");
             // Text is shown as text.
             let shown = text(preview(pdf.clone(), "text/plain", "notes.txt").await);
             assert!(shown.starts_with("%PDF-1.7"));

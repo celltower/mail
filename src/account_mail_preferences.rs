@@ -1280,11 +1280,12 @@ async fn key_action(action: &str, fingerprint: &str, email: &str) -> Result<KeyR
                 .await
                 .map_err(|e| e.to_string())?;
             if let Some(file) = rfd::AsyncFileDialog::new()
-                .set_file_name("public-key.asc")
+                .set_file_name(crate::documents::saved_attachment_name("public-key.asc"))
                 .save_file()
                 .await
             {
                 file.write(&data).await.map_err(|e| e.to_string())?;
+                crate::documents::harden_saved_download(file.path());
                 Ok(KeyResult::Done("Public key exported.".into()))
             } else {
                 Ok(KeyResult::Done("Cancelled.".into()))
@@ -1399,11 +1400,14 @@ pub(super) fn attach_reader(
 async fn export_message(data: Vec<u8>) -> Result<(), String> {
     if let Some(file) = rfd::AsyncFileDialog::new()
         .set_title("Save decrypted message (contains private content)")
-        .set_file_name("decrypted-message.eml")
+        .set_file_name(crate::documents::saved_attachment_name(
+            "decrypted-message.eml",
+        ))
         .save_file()
         .await
     {
         file.write(&data).await.map_err(|e| e.to_string())?;
+        crate::documents::harden_saved_download(file.path());
     }
     Ok(())
 }

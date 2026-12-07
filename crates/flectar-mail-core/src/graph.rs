@@ -207,7 +207,7 @@ fn graph_resource_url(segments: &[&str]) -> Result<url::Url> {
 }
 
 fn response_excerpt(body: &str) -> String {
-    http_body::single_line_excerpt(body, 512)
+    http_body::sensitive_excerpt(body, 512)
 }
 
 async fn post(

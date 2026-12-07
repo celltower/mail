@@ -173,7 +173,7 @@ impl Core {
             .first()
             .map(|event| event.uid.clone())
             .ok_or_else(|| CoreError::NotFound("invitation".into()))?;
-        let (account_id, own, from) = self
+        let (account_id, own, from, trusted) = self
             .db
             .read(move |conn| {
                 let row = repo::messages::get_row(conn, message_id)?
@@ -185,13 +185,14 @@ impl Core {
                         "move the message out of Spam or Trash first".into(),
                     ));
                 }
+                let (from, trusted) = repo::messages::senders(conn, &[message_id])?
+                    .remove(&message_id)
+                    .unwrap_or_default();
                 Ok((
                     row.account_id,
                     repo::sender_identities::own_addresses(conn, row.account_id)?,
-                    repo::messages::senders(conn, &[message_id])?
-                        .remove(&message_id)
-                        .map(|(from, _)| from)
-                        .unwrap_or_default(),
+                    from,
+                    trusted,
                 ))
             })
             .await?;
@@ -204,8 +205,10 @@ impl Core {
                 {
                     repo::calendar::hard_delete(&tx, removed.event.id)?;
                 }
-                // The user chose to act on this message, but it still changes
-                // an event the calendar has only when its organizer sent it.
+                // The user chose to add or answer this message, so a new event
+                // may join. Replacing one the calendar already has still
+                // needs a From the receiving server confirmed: clicking
+                // Accept does not prove the message is from the organizer.
                 repo::calendar::apply_invitation(
                     &tx,
                     account_id,
@@ -215,7 +218,7 @@ impl Core {
                     NewEvents::Add,
                     repo::calendar::Originator {
                         email: &from,
-                        trusted: true,
+                        trusted,
                     },
                 )?;
                 let added = repo::calendar::version(&tx, account_id, &uid)?

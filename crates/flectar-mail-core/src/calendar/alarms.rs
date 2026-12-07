@@ -11,6 +11,9 @@ use super::{param, parse_dt, parse_duration, parse_vtimezones, resolve_dt, split
 /// How many times an alarm may go off again after the first. RFC 5545 sets
 /// no limit; this keeps a malformed one from reminding all day.
 const MAX_REPEAT: u32 = 10;
+/// How many display alarms one event may schedule. A message can carry as
+/// many VALARMs as it likes; the rest are ignored.
+const MAX_ALARMS: usize = 10;
 /// The furthest ahead of its event a reminder can be chosen, in minutes:
 /// four weeks, as Google Calendar allows.
 pub const MAX_LEAD_MINUTES: i64 = 4 * 7 * 24 * 60;
@@ -223,6 +226,9 @@ impl EventDraft {
     fn push(&mut self, alarm: Draft) {
         let ids = (alarm.uid.clone(), alarm.snoozes.clone());
         let alarms = self.alarms.get_or_insert_with(Vec::new);
+        if alarms.len() >= MAX_ALARMS {
+            return;
+        }
         if let Some(done) = alarm.finish() {
             alarms.push(done);
             self.ids.push(ids);
@@ -501,6 +507,18 @@ mod tests {
         assert!(!alarms[0].acknowledged_after(first + 2 * MINUTE));
         // A repeat without a gap between is no repeat.
         assert_eq!((alarms[1].repeat, alarms[1].every), (0, 0));
+    }
+
+    #[test]
+    fn extra_display_alarms_are_dropped() {
+        let mut body = String::from("BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261210T090000Z\r\n");
+        for index in 0..30 {
+            body.push_str(&format!(
+                "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT{index}M\r\nEND:VALARM\r\n"
+            ));
+        }
+        body.push_str("END:VEVENT\r\n");
+        assert_eq!(parse(&calendar(&body)).series.unwrap().len(), MAX_ALARMS);
     }
 
     #[test]

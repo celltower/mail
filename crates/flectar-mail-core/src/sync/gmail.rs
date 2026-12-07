@@ -4036,7 +4036,21 @@ async fn prepare_draft(
         for (provider_id, file_path, filename, mime_type) in remote {
             let remaining = crate::MAX_DRAFT_ATTACHMENT_BYTES.saturating_sub(attachment_bytes);
             let bytes = if let Some(path) = file_path {
-                crate::file_io::read(path, remaining, "draft attachment").await?
+                let root = tokio::fs::canonicalize(ctx.paths.attachments_dir(config.id))
+                    .await
+                    .ok();
+                let canonical = tokio::fs::canonicalize(&path)
+                    .await
+                    .map_err(|error| CoreError::Other(format!("attachment {filename}: {error}")))?;
+                if !root
+                    .as_ref()
+                    .is_some_and(|root| canonical.starts_with(root))
+                {
+                    return Err(CoreError::Other(format!(
+                        "attachment {filename}: path is outside the attachment cache"
+                    )));
+                }
+                crate::file_io::read(canonical, remaining, "draft attachment").await?
             } else if let Some(provider_id) = provider_id {
                 let bytes = api.attachment(gm_msgid, &provider_id).await?;
                 if bytes.len() > remaining {

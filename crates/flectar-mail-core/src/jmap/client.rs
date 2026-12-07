@@ -625,6 +625,7 @@ async fn resolve_session_url(
     allow_local_http: bool,
     owner: Owner,
 ) -> Result<Url> {
+    let origin_host = current.host().map(|host| host.to_owned());
     let http = net::proxy::http_builder(owner)
         .timeout(net::timeouts::scaled(std::time::Duration::from_secs(30)))
         .redirect(reqwest::redirect::Policy::none())
@@ -675,6 +676,14 @@ async fn resolve_session_url(
         if next.scheme() != "https" && !local_http {
             return Err(CoreError::Jmap(
                 "JMAP discovery redirected to an insecure URL".into(),
+            ));
+        }
+        // A name the user typed may be on their own network. A redirect to a
+        // different literal address must be on the public internet, so a
+        // server cannot send the next request to loopback or link-local.
+        if !local_http && !redirect_address_allowed(&next, origin_host.as_ref()) {
+            return Err(CoreError::Jmap(
+                "JMAP discovery redirected to an address that is not public".into(),
             ));
         }
         current = next;
@@ -772,7 +781,7 @@ fn validate_session_endpoint(name: &str, value: &str, discovery: &Url) -> Result
         )));
     }
     if endpoint.scheme() == "https" {
-        return Ok(());
+        return session_endpoint_host(&endpoint, discovery, name);
     }
     let discovery_is_loopback = discovery.host().is_some_and(|host| match host {
         url::Host::Domain(host) => host.eq_ignore_ascii_case("localhost"),
@@ -788,6 +797,45 @@ fn validate_session_endpoint(name: &str, value: &str, discovery: &Url) -> Result
         Ok(())
     } else {
         Err(CoreError::Jmap(format!("Session {name} must use HTTPS")))
+    }
+}
+
+/// Session URLs are fetched with the account's credentials, so they stay on
+/// the host the user connected to. A literal address is also refused when it
+/// is not public, unless that is the host the user typed.
+fn session_endpoint_host(endpoint: &Url, discovery: &Url, name: &str) -> Result<()> {
+    let same_host = endpoint.host_str().is_some_and(|host| {
+        discovery
+            .host_str()
+            .is_some_and(|known| host.eq_ignore_ascii_case(known))
+    });
+    if !same_host {
+        return Err(CoreError::Jmap(format!(
+            "Session {name} must stay on the host the account connects to"
+        )));
+    }
+    if !redirect_address_allowed(endpoint, discovery.host().map(|host| host.to_owned()).as_ref()) {
+        return Err(CoreError::Jmap(format!(
+            "Session {name} uses an address that is not public"
+        )));
+    }
+    Ok(())
+}
+
+fn redirect_address_allowed(url: &Url, origin: Option<&url::Host>) -> bool {
+    let same = match (url.host(), origin) {
+        (Some(url::Host::Domain(host)), Some(url::Host::Domain(known))) => {
+            host.eq_ignore_ascii_case(known)
+        }
+        (Some(url::Host::Ipv4(host)), Some(url::Host::Ipv4(known))) => host == *known,
+        (Some(url::Host::Ipv6(host)), Some(url::Host::Ipv6(known))) => host == *known,
+        _ => false,
+    };
+    match url.host() {
+        Some(url::Host::Domain(_)) => true,
+        Some(url::Host::Ipv4(address)) => same || crate::net::public_ip(address.into()),
+        Some(url::Host::Ipv6(address)) => same || crate::net::public_ip(address.into()),
+        None => false,
     }
 }
 
@@ -914,6 +962,36 @@ pub fn supports_mail(client: &Client) -> bool {
 pub(crate) mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn session_endpoints_stay_on_the_connected_host() {
+        let discovery = Url::parse("https://mail.example").unwrap();
+        assert!(
+            validate_session_endpoint("apiUrl", "https://mail.example/jmap", &discovery).is_ok()
+        );
+        for endpoint in [
+            "https://collector.example/jmap",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://127.0.0.1/jmap",
+            "https://10.0.0.8/jmap",
+            "https://user:secret@mail.example/jmap",
+        ] {
+            assert!(
+                validate_session_endpoint("apiUrl", endpoint, &discovery).is_err(),
+                "{endpoint}"
+            );
+        }
+        let lan = Url::parse("https://192.168.1.10").unwrap();
+        assert!(validate_session_endpoint("apiUrl", "https://192.168.1.10/jmap", &lan).is_ok());
+        assert!(!redirect_address_allowed(
+            &Url::parse("https://127.0.0.1/jmap").unwrap(),
+            Some(&url::Host::Domain("mail.example".into())),
+        ));
+        assert!(redirect_address_allowed(
+            &Url::parse("https://192.168.1.10/jmap").unwrap(),
+            Some(&url::Host::Ipv4("192.168.1.10".parse().unwrap())),
+        ));
+    }
 
     #[test]
     fn the_longest_hold_comes_from_the_account_capability() {

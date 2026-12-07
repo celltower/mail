@@ -494,11 +494,19 @@ pub(super) fn open_email_link(opener: &ExternalUrlOpener, url: &str) -> Result<(
 pub(crate) fn external_link(url: &str) -> Option<&str> {
     let url = url.trim();
     let (scheme, _) = url.split_once(':')?;
-    matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "http" | "https" | "mailto" | "tel"
-    )
-    .then_some(url)
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "mailto" | "tel") {
+        return None;
+    }
+    // `https://brand.example@phish.example/` puts the brand in the userinfo
+    // and opens phish.example. Remote images already refuse that shape.
+    if matches!(scheme.as_str(), "http" | "https") {
+        let parsed = url::Url::parse(url).ok()?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return None;
+        }
+    }
+    Some(url)
 }
 
 pub(super) fn sync_reader_metadata(host: &ReaderRef, renderer: &Rc<RefCell<GpuEmailRenderer>>) {

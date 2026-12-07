@@ -1393,6 +1393,7 @@ async fn shared_outgoing(db: &crate::db::Db, account_id: i64, sync_id: &str) -> 
         .await?
         .ok_or_else(|| CoreError::NotFound("the scheduled message from another device".into()))?;
     let raw = crate::mime::with_date(&mime, &chrono::Local::now().to_rfc2822());
+    let raw = crate::mail_security::without_relayed_sender_headers(&raw)?;
     let parsed = crate::mime::parse_message(&raw)?;
     let headers = parsed.headers;
     let from = headers

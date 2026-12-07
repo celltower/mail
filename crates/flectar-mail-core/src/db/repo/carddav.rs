@@ -382,7 +382,8 @@ fn bump_entry_revision(conn: &Connection, entry: Option<i64>) -> Result<()> {
 /// overwritten: an ETag already seen keeps it, the server returning the
 /// pending document acknowledges it, and anything else becomes a conflict.
 /// A new resource whose UID matches a contact kept on this device after its
-/// address book was removed is linked to that contact again.
+/// address book was removed is linked to that contact again, and only when
+/// that book belonged to this account.
 pub fn apply_remote(
     conn: &Connection,
     book_id: i64,
@@ -462,9 +463,12 @@ pub fn apply_remote(
         (None, Some(uid)) => conn
             .query_row(
                 "SELECT id,document FROM contact_entries e WHERE uid=?1
+                   AND origin_account_id = (
+                     SELECT account_id FROM carddav_addressbooks WHERE id=?2
+                   )
                    AND NOT EXISTS(SELECT 1 FROM carddav_objects o WHERE o.entry_id=e.id)
                  ORDER BY id LIMIT 1",
-                [uid],
+                params![uid, book_id],
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?,
@@ -751,6 +755,7 @@ pub fn resolve_conflict(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::carddav::vcard::Card;
     use crate::db::testutil;
 
     fn google_config() -> CardDavConfig {
@@ -813,5 +818,66 @@ mod tests {
             conn.execute("UPDATE carddav_config SET kind='icloud'", [])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_detached_contact_relinks_only_on_its_own_account() {
+        let conn = testutil::conn();
+        testutil::seed_account(&conn);
+        conn.execute(
+            "INSERT INTO accounts (id, email, provider, auth_kind, username,
+             incoming_host, incoming_port, smtp_host, smtp_port, created_at, mail_protocol, settings_json)
+             VALUES (2,'other@test.dev','generic','password','other','h',993,'h',587,0,'imap','{\"connection\":{\"incomingSecurity\":\"tls\",\"smtpSecurity\":\"tls\"}}')",
+            [],
+        )
+        .unwrap();
+        let book =
+            upsert_addressbook(&conn, 1, "https://a.example/book", Some("A"), false).unwrap();
+        let card = Card::parse(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:pat-1\r\nFN:Pat\r\nEMAIL:pat@example.com\r\nEND:VCARD\r\n",
+        )
+        .unwrap();
+        apply_remote(&conn, book, "/pat.vcf", Some("etag"), &card).unwrap();
+        let entry: i64 = conn
+            .query_row(
+                "SELECT entry_id FROM carddav_objects WHERE addressbook_id=?1",
+                [book],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute("DELETE FROM carddav_addressbooks WHERE id=?1", [book])
+            .unwrap();
+        let origin: i64 = conn
+            .query_row(
+                "SELECT origin_account_id FROM contact_entries WHERE id=?1",
+                [entry],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(origin, 1);
+
+        let other =
+            upsert_addressbook(&conn, 2, "https://b.example/book", Some("B"), false).unwrap();
+        apply_remote(&conn, other, "/pat.vcf", Some("etag-b"), &card).unwrap();
+        let claimed: i64 = conn
+            .query_row(
+                "SELECT entry_id FROM carddav_objects WHERE addressbook_id=?1",
+                [other],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_ne!(claimed, entry, "another account does not take the contact");
+
+        let again =
+            upsert_addressbook(&conn, 1, "https://a.example/book", Some("A"), false).unwrap();
+        apply_remote(&conn, again, "/pat.vcf", Some("etag-a"), &card).unwrap();
+        let relinked: i64 = conn
+            .query_row(
+                "SELECT entry_id FROM carddav_objects WHERE addressbook_id=?1",
+                [again],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(relinked, entry);
     }
 }

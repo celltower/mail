@@ -185,6 +185,69 @@ pub(crate) fn safe_name(name: &str) -> String {
     }
 }
 
+/// A name for a file that arrived in mail or from a remote file store.
+/// Preview stays inside Flectar. The saved copy keeps its letters, but an
+/// ending the system would run or open as a page gains `.download`, so a
+/// double-click does not start it. The user can rename it after looking.
+pub(crate) fn saved_attachment_name(name: &str) -> String {
+    let name = safe_name(name);
+    let lower = name.to_ascii_lowercase();
+    let Some(dot) = lower.rfind('.') else {
+        return name;
+    };
+    let extension = &lower[dot + 1..];
+    if extension == "download" || !ACTIVE_DOWNLOAD_EXTENSIONS.contains(&extension) {
+        return name;
+    }
+    format!("{name}.download")
+}
+
+/// Endings that a desktop opens as a program, a script, a disk image, or a
+/// page. Compared after the name is folded to lower case.
+const ACTIVE_DOWNLOAD_EXTENSIONS: &[&str] = &[
+    "action",
+    "apk",
+    "app",
+    "applescript",
+    "bash",
+    "bat",
+    "cmd",
+    "com",
+    "command",
+    "cpl",
+    "deb",
+    "desktop",
+    "dll",
+    "dmg",
+    "eml",
+    "dylib",
+    "exe",
+    "htm",
+    "html",
+    "jar",
+    "jse",
+    "js",
+    "lnk",
+    "msi",
+    "msp",
+    "pkg",
+    "ps1",
+    "rpm",
+    "scpt",
+    "scr",
+    "sh",
+    "so",
+    "svg",
+    "terminal",
+    "url",
+    "vbe",
+    "vbs",
+    "workflow",
+    "wsf",
+    "xhtml",
+    "zsh",
+];
+
 /// Builds the dialog for a download, starting in the directory the user
 /// configured in Settings.
 pub(crate) fn download_dialog(title: impl Into<String>, setting: &str) -> DocumentDialog {
@@ -343,10 +406,72 @@ impl DocumentProvider for DesktopDocuments {
             flectar_mail_core::files::save_cached_file(&path, file.path())
                 .await
                 .map_err(|e| e.to_string())?;
-            #[cfg(windows)]
-            mark_of_the_web(file.path());
+            harden_saved_download(file.path());
             Ok(true)
         })
+    }
+}
+
+/// A file the user saved from mail is a document. Clear execute permission,
+/// and on Windows and macOS mark it as a download.
+pub(crate) fn harden_saved_download(path: &Path) {
+    #[cfg(unix)]
+    clear_execute_permission(path);
+    #[cfg(windows)]
+    mark_of_the_web(path);
+    #[cfg(target_os = "macos")]
+    quarantine_download(path);
+}
+
+/// Drop the execute bits. The file can still be read and, if the user
+/// renames it, opened on purpose.
+#[cfg(unix)]
+fn clear_execute_permission(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return;
+    };
+    let mode = metadata.permissions().mode() & !0o111;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+}
+
+/// The `com.apple.quarantine` value Gatekeeper reads: flags, a hex
+/// timestamp, and the agent that saved the file.
+fn quarantine_value(saved_at_secs: u64) -> String {
+    format!("0083;{saved_at_secs:x};Flectar Mail;")
+}
+
+/// Marks a saved file as downloaded from the internet, so macOS asks before
+/// opening a program or a disk image that arrived in a message.
+#[cfg(target_os = "macos")]
+fn quarantine_download(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let saved_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let value = quarantine_value(saved_at);
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let name = c"com.apple.quarantine";
+    // SAFETY: `path` and `name` are NUL-terminated, and `value` is read only
+    // for `value.len()` bytes. `setxattr` does not retain either pointer.
+    let result = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    if result != 0 {
+        tracing::debug!(
+            error = %std::io::Error::last_os_error(),
+            "saved file left without quarantine"
+        );
     }
 }
 
@@ -373,12 +498,60 @@ mod tests {
     };
 
     #[test]
+    fn quarantine_names_flectar_and_the_internet_zone() {
+        let value = quarantine_value(0x6789abcd);
+        assert_eq!(value, "0083;6789abcd;Flectar Mail;");
+        assert!(value.starts_with("0083;"));
+        assert!(value.contains("Flectar Mail"));
+    }
+
+    #[test]
     fn saved_names_keep_no_bidirectional_controls() {
         assert_eq!(safe_name("invoice_\u{202E}fdp.exe"), "invoice_fdp.exe");
         assert_eq!(safe_name("\u{2067}report\u{2069}.pdf"), "report.pdf");
         assert_eq!(safe_name("\u{202E}"), "download");
         // Joiners belong to the name.
         assert_eq!(safe_name("می\u{200C}خواهم.txt"), "می\u{200C}خواهم.txt");
+    }
+
+    #[test]
+    fn saved_attachments_do_not_keep_an_ending_the_system_runs() {
+        assert_eq!(
+            saved_attachment_name("invoice.pdf"),
+            "invoice.pdf"
+        );
+        assert_eq!(
+            saved_attachment_name("update.dmg"),
+            "update.dmg.download"
+        );
+        assert_eq!(
+            saved_attachment_name("original.eml"),
+            "original.eml.download"
+        );
+        assert_eq!(
+            saved_attachment_name("page.HTML"),
+            "page.HTML.download"
+        );
+        assert_eq!(saved_attachment_name("run.exe.download"), "run.exe.download");
+        assert_eq!(
+            saved_attachment_name("invoice_\u{202E}fdp.exe"),
+            "invoice_fdp.exe.download"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_file_loses_its_execute_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("run.sh");
+        std::fs::write(&file, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        clear_execute_permission(&file);
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o111,
+            0
+        );
     }
 
     #[cfg(windows)]

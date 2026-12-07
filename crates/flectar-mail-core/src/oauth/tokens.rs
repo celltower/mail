@@ -309,7 +309,7 @@ impl TokenProvider {
             } else {
                 CoreError::Auth(format!(
                     "scoped token request failed: {}",
-                    crate::http_body::single_line_excerpt(&body, 512)
+                    crate::http_body::sensitive_excerpt(&body, 512)
                 ))
             }
         })?;
@@ -375,7 +375,7 @@ impl TokenProvider {
             } else {
                 CoreError::Auth(format!(
                     "token refresh failed: {}",
-                    crate::http_body::single_line_excerpt(&body, 512)
+                    crate::http_body::sensitive_excerpt(&body, 512)
                 ))
             }
         })?;

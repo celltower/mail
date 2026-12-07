@@ -8124,7 +8124,9 @@ impl Core {
             .await?;
 
         if let Some(path) = file_path
-            && tokio::fs::metadata(&path).await.is_ok()
+            && self
+                .cached_attachment_stays_inside(message_id, std::path::Path::new(&path))
+                .await
         {
             if let Err(error) = self
                 .index_attachment_text(attachment_id, std::path::Path::new(&path))
@@ -8234,6 +8236,39 @@ impl Core {
             tracing::debug!(%error,"attachment text indexing deferred");
         }
         Ok(path_str)
+    }
+
+    /// Whether a cached attachment path still names a file inside this
+    /// account's attachment directory. A path stored in the database, or a
+    /// symlink put in its place, must not be opened when it points elsewhere.
+    async fn cached_attachment_stays_inside(
+        &self,
+        message_id: i64,
+        path: &std::path::Path,
+    ) -> bool {
+        let account_id = self
+            .db
+            .read(move |conn| {
+                conn.query_row(
+                    "SELECT account_id FROM messages WHERE id = ?1",
+                    [message_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(Into::into)
+            })
+            .await
+            .ok()
+            .flatten();
+        let Some(account_id) = account_id else {
+            return false;
+        };
+        let Ok(root) = tokio::fs::canonicalize(self.paths.attachments_dir(account_id)).await else {
+            return false;
+        };
+        tokio::fs::canonicalize(path)
+            .await
+            .is_ok_and(|file| file.starts_with(&root))
     }
 
     /// Compose "To" autocomplete. `account_id` Some scopes suggestions to the
@@ -18976,12 +19011,19 @@ mod invitation_tests {
             calendar::parse_dt("20261122T090000Z").unwrap().0
         );
         // One the receiving server didn't confirm as the organizer's, which
-        // anyone could forge, leaves the calendar as it was.
+        // anyone could forge, leaves the calendar as it was. Answering that
+        // message does not replace the event either: Accept is not proof
+        // that the From address is the organizer.
         let forged = calendar
             .replace("SEQUENCE:0", "SEQUENCE:2")
             .replace("20261120T090000Z", "20261123T090000Z");
-        arriving(&core, "bob@example.com", &forged, false).await;
+        let forged_id = arriving(&core, "bob@example.com", &forged, false).await;
         assert!(!card(&core, update).await.out_of_date);
+        let kept = card(&core, update).await.starts_at;
+        core.answer_invitation(forged_id, "accepted", None)
+            .await
+            .unwrap();
+        assert_eq!(card(&core, update).await.starts_at, kept);
     }
 
     #[tokio::test]

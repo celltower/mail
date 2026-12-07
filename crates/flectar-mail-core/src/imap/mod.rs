@@ -1671,7 +1671,30 @@ pub async fn fetch_full(session: &mut Session, uid: u32) -> Result<Option<Vec<u8
     .await
 }
 
+/// Refuse a message whose reported size is already over the cache limit,
+/// before the body is requested. A server that omits the size is still
+/// checked once the body arrives.
+async fn refuse_oversized_message(session: &mut Session, uid_set: &str) -> Result<()> {
+    let mut stream = session
+        .uid_fetch(uid_set, "(UID RFC822.SIZE)")
+        .await
+        .map_err(command_error)?;
+    while let Some(item) = stream.next().await {
+        let fetch = item.map_err(command_error)?;
+        if fetch.size.is_some_and(|size| {
+            usize::try_from(size).unwrap_or(usize::MAX) > crate::MAX_CACHED_MESSAGE_BYTES
+        }) {
+            return Err(CoreError::ResponseTooLarge {
+                context: "IMAP message",
+                max_bytes: crate::MAX_CACHED_MESSAGE_BYTES,
+            });
+        }
+    }
+    Ok(())
+}
+
 async fn fetch_full_inner(session: &mut Session, uid: u32) -> Result<Option<Vec<u8>>> {
+    refuse_oversized_message(session, &uid.to_string()).await?;
     let mut body = None;
     {
         let mut stream = session
@@ -1681,6 +1704,12 @@ async fn fetch_full_inner(session: &mut Session, uid: u32) -> Result<Option<Vec<
         while let Some(item) = stream.next().await {
             let fetch = item.map_err(command_error)?;
             if let Some(b) = fetch.body() {
+                if b.len() > crate::MAX_CACHED_MESSAGE_BYTES {
+                    return Err(CoreError::ResponseTooLarge {
+                        context: "IMAP message",
+                        max_bytes: crate::MAX_CACHED_MESSAGE_BYTES,
+                    });
+                }
                 body = Some(b.to_vec());
             }
         }
@@ -1704,6 +1733,7 @@ async fn fetch_full_batch_inner(
     session: &mut Session,
     uid_set: &str,
 ) -> Result<Vec<(u32, Vec<u8>)>> {
+    refuse_oversized_message(session, uid_set).await?;
     let mut out = Vec::new();
     {
         let mut stream = session
@@ -1713,6 +1743,12 @@ async fn fetch_full_batch_inner(
         while let Some(item) = stream.next().await {
             let fetch = item.map_err(command_error)?;
             if let (Some(uid), Some(b)) = (fetch.uid, fetch.body()) {
+                if b.len() > crate::MAX_CACHED_MESSAGE_BYTES {
+                    return Err(CoreError::ResponseTooLarge {
+                        context: "IMAP message",
+                        max_bytes: crate::MAX_CACHED_MESSAGE_BYTES,
+                    });
+                }
                 out.push((uid, b.to_vec()));
             }
         }

@@ -13,6 +13,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetTextMetricsW, HDC, HFONT, OUT_TT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
     TEXTMETRICW, TRANSPARENT,
 };
+use windows_sys::Win32::System::Memory::{
+    MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SPI_SETHIGHCONTRAST, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE,
 };
@@ -85,7 +88,8 @@ pub(crate) unsafe fn recoloured(message: u32, wparam: WPARAM, lparam: LPARAM) ->
 /// the badges.
 ///
 /// # Safety
-/// `lparam` is null or a NUL-terminated string, as the message passes.
+/// `lparam` is what the message passes. It is read only when the bytes of
+/// `ImmersiveColorSet` and its terminating NUL lie in one committed region.
 unsafe fn colours_changed(wparam: WPARAM, lparam: LPARAM) -> bool {
     if wparam == SPI_SETHIGHCONTRAST as WPARAM {
         return true;
@@ -94,15 +98,34 @@ unsafe fn colours_changed(wparam: WPARAM, lparam: LPARAM) -> bool {
     if area.is_null() {
         return false;
     }
-    let expected = "ImmersiveColorSet\0".encode_utf16();
-    for (index, wanted) in expected.enumerate() {
-        // SAFETY: the string is read only up to its NUL, or the first
-        // difference before it.
-        if unsafe { *area.add(index) } != wanted {
-            return false;
-        }
+    // Another process can post this message with a short or unmapped
+    // pointer. Read only the name, and only when that many code units are
+    // inside the committed region that contains the pointer.
+    let needed = "ImmersiveColorSet".encode_utf16().count() + 1;
+    let mut info = std::mem::zeroed::<MEMORY_BASIC_INFORMATION>();
+    let written = unsafe {
+        VirtualQuery(
+            area.cast(),
+            &mut info,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if written == 0 || info.State & MEM_COMMIT == 0 || info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0
+    {
+        return false;
     }
-    true
+    let start = area as usize;
+    let region_start = info.BaseAddress as usize;
+    let region_end = region_start.saturating_add(info.RegionSize);
+    if start < region_start || start >= region_end {
+        return false;
+    }
+    let available = (region_end - start) / std::mem::size_of::<u16>();
+    if available < needed {
+        return false;
+    }
+    let units = unsafe { std::slice::from_raw_parts(area, needed) };
+    super::utf16_c_string_eq(units, "ImmersiveColorSet")
 }
 
 /// How much bold system text covers each pixel of a badge `height` pixels

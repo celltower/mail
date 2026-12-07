@@ -101,6 +101,7 @@ const MIGRATIONS: &[Migration] = &[
         "migrations/079_gmail_label_list_visibility.sql"
     )),
     Migration::Plain(include_str!("migrations/080_server_rule_mirrors.sql")),
+    Migration::Plain(include_str!("migrations/081_contact_origin_account.sql")),
 ];
 pub const LATEST_VERSION: i64 = MIGRATIONS.len() as i64;
 

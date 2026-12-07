@@ -741,7 +741,7 @@ pub(crate) fn register(
                         documents
                             .export_with(
                                 path.into(),
-                                crate::documents::safe_name(
+                                crate::documents::saved_attachment_name(
                                     selected.filename.as_deref().unwrap_or("attachment"),
                                 ),
                                 dialog,
