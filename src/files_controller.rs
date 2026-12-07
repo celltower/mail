@@ -2,7 +2,7 @@
 //! schedule work; protocol, database, dialogs and disk I/O never block Slint.
 use crate::date_format::{self, DateFormats, DateStyle};
 use crate::document_preview::{Preview, preview};
-use crate::documents::safe_name;
+use crate::documents::saved_attachment_name;
 use crate::{AppWindow, FileRow, FilesUi, InboxState, OperationRow};
 use flectar_mail_core::files::{
     self, FileClient,
@@ -390,7 +390,7 @@ pub(crate) fn register(
                         })
                         .unwrap_or_else(|_| "download".into());
                     let dialog = crate::documents::download_dialog_for(&core).await;
-                    result = documents.export_with(path, safe_name(&name), dialog).await.map(|saved| {
+                    result = documents.export_with(path, saved_attachment_name(&name), dialog).await.map(|saved| {
                         ServiceOutput::Status(
                             if saved {
                                 "File downloaded."
