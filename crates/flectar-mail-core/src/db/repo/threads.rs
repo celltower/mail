@@ -568,7 +568,9 @@ fn build_filter(
 pub fn list(conn: &Connection, args: &ListArgs) -> Result<ThreadPage> {
     let (sql, bind) = list_sql(args);
 
-    let mut stmt = conn.prepare(&sql)?;
+    // prepare_cached: the SQL text repeats across pages (only the cursor
+    // binds change), so skip re-planning on every call.
+    let mut stmt = conn.prepare_cached(&sql)?;
     let params_ref: Vec<&dyn rusqlite::types::ToSql> = bind.iter().map(|b| b.as_ref()).collect();
     let mut threads = stmt
         .query_map(params_ref.as_slice(), summary_from_row)?
@@ -636,7 +638,9 @@ pub fn count(conn: &Connection, args: &ListArgs) -> Result<usize> {
     );
     let params_ref: Vec<&dyn rusqlite::types::ToSql> =
         bind.iter().map(|value| value.as_ref()).collect();
-    let count = conn.query_row(&sql, params_ref.as_slice(), |row| row.get::<_, i64>(0))?;
+    // Same statement text on every sidebar refresh for a given scope.
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let count = stmt.query_row(params_ref.as_slice(), |row| row.get::<_, i64>(0))?;
     Ok(count.max(0) as usize)
 }
 
@@ -738,7 +742,8 @@ pub fn list_messages(
     cursor: Option<MessageCursor>,
 ) -> Result<MessagePage> {
     let (sql, bind) = list_messages_sql(args, cursor);
-    let mut stmt = conn.prepare(&sql)?;
+    // prepare_cached: paging reuses this text; only the cursor binds change.
+    let mut stmt = conn.prepare_cached(&sql)?;
     let params_ref: Vec<&dyn rusqlite::types::ToSql> = bind.iter().map(|b| b.as_ref()).collect();
     let mut messages = stmt
         .query_map(params_ref.as_slice(), message_summary_from_row)?
