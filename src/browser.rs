@@ -187,6 +187,8 @@ mod dispatch_tests {
             "javascript:alert(1)",
             "data:text/html,hello",
             "file:///tmp/message.html",
+            "https://user:secret@phish.example/login",
+            "https://trusted.example@phish.example/continue",
             "intent://example.com",
         ] {
             assert!(open_email_link(&opener, url).is_err(), "{url}");

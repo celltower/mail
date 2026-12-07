@@ -365,7 +365,7 @@ pub fn join_meeting(
     let link = joined.recv_timeout(SAVE_LIMIT).ok().flatten();
     drop(hold);
     link.as_deref()
-        .and_then(crate::mail_render_projection::external_link)
+        .filter(|url| flectar_mail_core::calendar::is_meeting_link(url))
         .map(str::to_owned)
 }
 

@@ -2356,9 +2356,11 @@ fn browser_url(href: &str) -> Option<String> {
     let (scheme, _) = href.split_once(':')?;
     let scheme = scheme.to_ascii_lowercase();
     match scheme.as_str() {
-        "http" | "https" | "mailto" | "tel" => {
-            url::Url::parse(href).ok().map(|url| url.to_string())
+        "http" | "https" => {
+            let url = url::Url::parse(href).ok()?;
+            (url.username().is_empty() && url.password().is_none()).then(|| url.to_string())
         }
+        "mailto" | "tel" => url::Url::parse(href).ok().map(|url| url.to_string()),
         _ => None,
     }
 }
