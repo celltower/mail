@@ -345,8 +345,50 @@ impl DocumentProvider for DesktopDocuments {
                 .map_err(|e| e.to_string())?;
             #[cfg(windows)]
             mark_of_the_web(file.path());
+            #[cfg(target_os = "macos")]
+            quarantine_download(file.path());
             Ok(true)
         })
+    }
+}
+
+/// The `com.apple.quarantine` value Gatekeeper reads: flags, a hex
+/// timestamp, and the agent that saved the file.
+fn quarantine_value(saved_at_secs: u64) -> String {
+    format!("0083;{saved_at_secs:x};Flectar Mail;")
+}
+
+/// Marks a saved file as downloaded from the internet, so macOS asks before
+/// opening a program or a disk image that arrived in a message.
+#[cfg(target_os = "macos")]
+fn quarantine_download(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let saved_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let value = quarantine_value(saved_at);
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let name = c"com.apple.quarantine";
+    // SAFETY: `path` and `name` are NUL-terminated, and `value` is read only
+    // for `value.len()` bytes. `setxattr` does not retain either pointer.
+    let result = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    if result != 0 {
+        tracing::debug!(
+            error = %std::io::Error::last_os_error(),
+            "saved file left without quarantine"
+        );
     }
 }
 
@@ -371,6 +413,14 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn quarantine_names_flectar_and_the_internet_zone() {
+        let value = quarantine_value(0x6789abcd);
+        assert_eq!(value, "0083;6789abcd;Flectar Mail;");
+        assert!(value.starts_with("0083;"));
+        assert!(value.contains("Flectar Mail"));
+    }
 
     #[test]
     fn saved_names_keep_no_bidirectional_controls() {
