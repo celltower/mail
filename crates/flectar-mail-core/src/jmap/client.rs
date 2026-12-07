@@ -814,7 +814,10 @@ fn session_endpoint_host(endpoint: &Url, discovery: &Url, name: &str) -> Result<
             "Session {name} must stay on the host the account connects to"
         )));
     }
-    if !redirect_address_allowed(endpoint, discovery.host().map(|host| host.to_owned()).as_ref()) {
+    if !redirect_address_allowed(
+        endpoint,
+        discovery.host().map(|host| host.to_owned()).as_ref(),
+    ) {
         return Err(CoreError::Jmap(format!(
             "Session {name} uses an address that is not public"
         )));
