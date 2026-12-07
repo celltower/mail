@@ -248,8 +248,8 @@ fn close_inherited_descriptors() -> std::io::Result<()> {
 #[cfg(linux_desktop)]
 fn sandbox() -> Result<(), Box<dyn std::error::Error>> {
     use landlock::{
-        ABI, Access, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
-        path_beneath_rules,
+        ABI, Access, AccessFs, RestrictSelfAttr, Ruleset, RulesetAttr, RulesetCreatedAttr,
+        RulesetStatus, path_beneath_rules,
     };
     use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
     let status = Ruleset::default()
@@ -264,6 +264,11 @@ fn sandbox() -> Result<(), Box<dyn std::error::Error>> {
             ],
             AccessFs::from_read(ABI::V1),
         ))?
+        // PDFium's library init can start threads before this runs. The
+        // rules have to cover those threads, not only the one that calls
+        // restrict_self. Kernels older than Landlock ABI 8 ignore the flag
+        // and keep today's single-thread behaviour.
+        .all_threads(true)?
         .restrict_self()?;
     if !status.no_new_privs {
         return Err("PDF sandbox requires no_new_privs".into());
@@ -338,7 +343,9 @@ fn sandbox() -> Result<(), Box<dyn std::error::Error>> {
         std::env::consts::ARCH.try_into()?,
     )?
     .try_into()?;
-    seccompiler::apply_filter(&filter)?;
+    // Same reason as Landlock: a thread started during PDFium init must not
+    // keep the unrestricted filter.
+    seccompiler::apply_filter_all_threads(&filter)?;
     Ok(())
 }
 
