@@ -208,6 +208,7 @@ const ACTIVE_DOWNLOAD_EXTENSIONS: &[&str] = &[
     "action",
     "apk",
     "app",
+    "appimage",
     "applescript",
     "bash",
     "bat",
@@ -222,26 +223,39 @@ const ACTIVE_DOWNLOAD_EXTENSIONS: &[&str] = &[
     "eml",
     "dylib",
     "exe",
+    "hta",
     "htm",
     "html",
+    "img",
+    "inetloc",
+    "iso",
     "jar",
     "jse",
     "js",
+    "library-ms",
     "lnk",
+    "mht",
+    "mhtml",
     "msi",
     "msp",
     "pkg",
     "ps1",
     "rpm",
+    "run",
+    "scf",
     "scpt",
     "scr",
+    "search-ms",
+    "settingcontent-ms",
     "sh",
+    "shtml",
     "so",
     "svg",
     "terminal",
     "url",
     "vbe",
     "vbs",
+    "webloc",
     "workflow",
     "wsf",
     "xhtml",
@@ -516,27 +530,32 @@ mod tests {
 
     #[test]
     fn saved_attachments_do_not_keep_an_ending_the_system_runs() {
-        assert_eq!(
-            saved_attachment_name("invoice.pdf"),
-            "invoice.pdf"
-        );
-        assert_eq!(
-            saved_attachment_name("update.dmg"),
-            "update.dmg.download"
-        );
+        assert_eq!(saved_attachment_name("invoice.pdf"), "invoice.pdf");
+        assert_eq!(saved_attachment_name("update.dmg"), "update.dmg.download");
         assert_eq!(
             saved_attachment_name("original.eml"),
             "original.eml.download"
         );
+        assert_eq!(saved_attachment_name("page.HTML"), "page.HTML.download");
         assert_eq!(
-            saved_attachment_name("page.HTML"),
-            "page.HTML.download"
+            saved_attachment_name("run.exe.download"),
+            "run.exe.download"
         );
-        assert_eq!(saved_attachment_name("run.exe.download"), "run.exe.download");
         assert_eq!(
             saved_attachment_name("invoice_\u{202E}fdp.exe"),
             "invoice_fdp.exe.download"
         );
+        assert_eq!(
+            saved_attachment_name("release.AppImage"),
+            "release.AppImage.download"
+        );
+        assert_eq!(
+            saved_attachment_name("Invite.webloc"),
+            "Invite.webloc.download"
+        );
+        assert_eq!(saved_attachment_name("Sync.scf"), "Sync.scf.download");
+        assert_eq!(saved_attachment_name("disk.iso"), "disk.iso.download");
+        assert_eq!(saved_attachment_name("page.mhtml"), "page.mhtml.download");
     }
 
     #[cfg(unix)]
@@ -790,7 +809,10 @@ mod tests {
             imports: AtomicUsize::new(0),
             cancel_after: usize::MAX,
         });
-        let documents = provider.import_many(20, DocumentDialog::default()).await.unwrap();
+        let documents = provider
+            .import_many(20, DocumentDialog::default())
+            .await
+            .unwrap();
         assert_eq!(documents.len(), 1);
         assert_eq!(provider.imports.load(Ordering::SeqCst), 1);
         drop(documents);
@@ -805,7 +827,10 @@ mod tests {
             imports: AtomicUsize::new(0),
             cancel_after: 0,
         });
-        let documents = provider.import_many(20, DocumentDialog::default()).await.unwrap();
+        let documents = provider
+            .import_many(20, DocumentDialog::default())
+            .await
+            .unwrap();
         assert!(documents.is_empty());
         assert_eq!(provider.imports.load(Ordering::SeqCst), 1);
     }
